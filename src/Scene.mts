@@ -1,8 +1,12 @@
-import { Body } from "./Body.mjs";
+import { Body, G } from "./Body.mjs";
 import { SceneEventHandler } from "./SceneEventHandler.mjs";
 import { adjustViewport, formatTimewarp } from "./toolbox.mjs";
 import { Vector2 } from "./Vector2.mjs";
 
+// Limit work per frame and keep steps small relative to local orbital motion
+const MAX_STEPS_PER_FRAME = 256;
+const MAX_FRAME_SECONDS = 0.1;
+const STEP_FRACTION = 0.03;
 const DEBUG_INTERVAL_MS = 500;
 const TRACK_ANIM_NUM_FRAMES = 99;
 const TRACK_ANIM_DURATION_MS = 495;
@@ -51,6 +55,7 @@ export class Scene {
     #lastDebugTS = 0; // MS timestamp of last debug poll
     #lastFrameTS: number = null; // MS timestamp of last frame start
     #isRunning = false;
+    #warpLimited = false;
 
     // Bodies
     bodies: Body[]; // Array of Body objects in simulation
@@ -161,8 +166,13 @@ export class Scene {
 
     setTimewarpIndex(index: number) {
         this.#timewarpIndex = Math.max(0, Math.min(timewarpIntervals.length-1, index));
-        $("#timewarp").text(formatTimewarp(this.getTimewarpScale()));
+        this.#updateTimewarpDisplay();
     }
+
+    #updateTimewarpDisplay() {
+        $("#timewarp").text(formatTimewarp(this.getTimewarpScale()) + (this.#warpLimited ? " (limited)" : ""));
+    }
+
     setZoom(scale: number) {
         this.#zoomScale = Math.min(MAX_ZOOM, Math.max(1, scale));
         ($("#zoom")[0] as HTMLInputElement).value = "" + Math.log2(this.#zoomScale);
@@ -180,58 +190,101 @@ export class Scene {
         this.requestManualRedraw(); // Request redraw
     }
 
-    // Tick method
-    #tick(dt: number) {
-        // Handle high-timewarps
-        const timewarpScale = this.getTimewarpScale();
-        const iter = Math.ceil(timewarpScale / 1e7);
-        const dtScaled = dt * timewarpScale / iter;
-        for (let _ = 0; _ < iter; _++) {
-            // Tick each body
-            for (let i = 0; i < this.bodies.length; ++i)
-                this.bodies[i].tick(this.bodies, dtScaled);
+    // Used to choose step from local orbital and relative-motion timescales
+    #safeStep(): number {
+        let limit = Infinity;
+        for (let i = 0; i < this.bodies.length; ++i) {
+            const a = this.bodies[i];
+            for (let j = i + 1; j < this.bodies.length; ++j) {
+                const b = this.bodies[j];
+                const distance = Math.hypot(b.pos.x - a.pos.x, b.pos.y - a.pos.y);
 
-            // Check for collisions
-            const newBodies = [];
-            for (let i = 0; i < this.bodies.length; ++i) {
-                // Merge bodies if collided
-                const collidedBodies = this.bodies[i].getCollidedBodies();
-                if (collidedBodies.length && !this.bodies[i].isDestroyed()) {
-                    const newBody = Body.merge(this.bodies[i], ...collidedBodies);
-                    newBodies.push( newBody ); // Add new body to bodies
-                    this.#createSidebarElement( newBody ); // Create new sidebar element
+                if (distance <= a.radius + b.radius) continue;
 
-                    // Track new body if needed
-                    if (this.#trackedBody === null) continue;
-                    if (this.bodies[i] === this.#trackedBody) {
-                        this.#trackedBody = newBody;
-                        continue;
-                    }
-                    for (let j = 0; j < collidedBodies.length; ++j) {
-                        if (collidedBodies[j] === this.#trackedBody) {
-                            this.#trackedBody = newBody;
-                            break;
-                        }
-                    }
-                }
+                const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y;
+                const dvx = b.velocity.x - a.velocity.x, dvy = b.velocity.y - a.velocity.y;
+                const relativeSpeed = Math.hypot(dvx, dvy);
+                const collisionRadius = a.radius + b.radius;
+
+                // Avoid skipping collision diameter near approaching body
+                if (distance < 4 * collisionRadius && dx * dvx + dy * dvy < 0 && relativeSpeed > 0)
+                    limit = Math.min(limit, 0.25 * collisionRadius / relativeSpeed);
+
+                const gravity = G * (a.mass + b.mass);
+                if (gravity > 0) limit = Math.min(limit, STEP_FRACTION * Math.sqrt(distance ** 3 / gravity));
+                if (relativeSpeed > 0) limit = Math.min(limit, STEP_FRACTION * distance / relativeSpeed);
             }
-
-            // Free destroyed bodies (O(1) swap removal)
-            for (let i = 0; i < this.bodies.length; ++i) {
-                const body = this.bodies[i];
-                if (body.isDestroyed()) {
-                    this.bodies[i--] = this.bodies[this.bodies.length-1];
-                    this.bodies.pop();
-                    $(`#body-${body.id}`).remove(); // Delete sidebar element
-
-                    // Untrack if destroyed
-                    if (this.#trackedBody === body) this.untrack();
-                }
-            }
-
-            // Insert new bodies
-            this.bodies.push(...newBodies);
         }
+        return limit;
+    }
+
+    #updateAccelerations() {
+        for (const body of this.bodies) body.updateAcceleration(this.bodies);
+    }
+
+    // Advance positions together using velocity Verlet integration
+    #tick(dt: number) {
+        const elapsed = Math.max(0, Math.min(dt, MAX_FRAME_SECONDS));
+        let remaining = elapsed * this.getTimewarpScale();
+        let steps = 0;
+        this.#updateAccelerations();
+        this.#mergeCollisions();
+        this.#updateAccelerations();
+
+        while (remaining > 0 && steps++ < MAX_STEPS_PER_FRAME) {
+            const step = Math.min(remaining, this.#safeStep());
+
+            // Update positions
+            if (!(step > 0) || !Number.isFinite(step)) break;
+            for (const body of this.bodies) body.advanceVelocity(step / 2);
+            for (const body of this.bodies) body.advancePosition(step);
+            this.#updateAccelerations();
+
+            for (const body of this.bodies)
+                body.advanceVelocity(step / 2);
+            this.#mergeCollisions();
+            this.#updateAccelerations();
+            remaining = Math.max(0, remaining - step);
+        }
+
+        const limited = dt > MAX_FRAME_SECONDS || remaining > 1e-9;
+        if (limited !== this.#warpLimited) {
+            this.#warpLimited = limited;
+            this.#updateTimewarpDisplay();
+        }
+    }
+
+    #mergeCollisions() {
+        // Check for collisions
+        const newBodies = [];
+        for (let i = 0; i < this.bodies.length; ++i) {
+            // Merge bodies if collided
+            const collidedBodies = this.bodies[i].getCollidedBodies();
+            if (collidedBodies.length && !this.bodies[i].isDestroyed()) {
+                const newBody = Body.merge(this.bodies[i], ...collidedBodies);
+                newBodies.push( newBody ); // Add new body to bodies
+                this.#createSidebarElement( newBody ); // Create new sidebar element
+
+                // Preserve tracking when connected collision includes tracked body
+                if (this.#trackedBody?.isDestroyed()) this.#trackedBody = newBody;
+            }
+        }
+
+        // Free destroyed bodies (O(1) swap removal)
+        for (let i = 0; i < this.bodies.length; ++i) {
+            const body = this.bodies[i];
+            if (body.isDestroyed()) {
+                this.bodies[i--] = this.bodies[this.bodies.length-1];
+                this.bodies.pop();
+                $(`#body-${body.id}`).remove(); // Delete sidebar element
+
+                // Untrack if destroyed
+                if (this.#trackedBody === body) this.untrack();
+            }
+        }
+
+        // Insert new bodies
+        this.bodies.push(...newBodies);
     }
 
     // Draw method
@@ -323,6 +376,7 @@ export class Scene {
 
         // Set initial zoom & timewarp
         this.setZoom(1);
+        this.#warpLimited = false;
         this.setTimewarpIndex(0);
 
         // Clear bodies container

@@ -2,14 +2,14 @@ import { SceneOpts } from "./Scene.mjs";
 import { plotVector, uuidv4 } from "./toolbox.mjs";
 import { Vector2 } from "./Vector2.mjs";
 
-const G = 6.6743e-11; // Gravitational constant
+export const G = 6.6743e-11; // Gravitational constant
 
 export class Body {
     id: string; // UUID for each body
 
     pos: Vector2; // Cartesian coordinates, in meters
     velocity: Vector2; // Body velocity components, in m/s
-    accel: Vector2; // Body velocity components, in m/s/s
+    accel: Vector2; // Acceleration components, in m/s^2
     mass: number; // Body mass, in KG
     radius: number; // Body radius, in meters
     name: string; // Body name
@@ -36,34 +36,33 @@ export class Body {
         this.#collidedBodies = [];
     }
 
-    // Tick method
-    tick(bodies: Body[], dt: number) {
-        // Calculate force from all other bodies
+    // Calculate accelerations from common snapshot of body positions
+    updateAcceleration(bodies: Body[]) {
         this.accel.x = this.accel.y = 0;
-        for (let i = 0; i < bodies.length; ++i) {
-            if (bodies[i].id === this.id) continue; // Skip this
-            const body = bodies[i];
+        this.#collidedBodies = [];
+        for (const body of bodies) {
+            if (body === this) continue;
 
-            // Calculate the gravitational force between both bodies
             const dx = body.pos.x - this.pos.x;
             const dy = body.pos.y - this.pos.y;
             const distSquared = dx * dx + dy * dy;
-            const theta = Math.atan2(dy, dx);
-
-            // Check for collision
-            if (Math.sqrt(distSquared) < this.radius + body.radius) {
+            if (distSquared <= (this.radius + body.radius) ** 2) {
                 this.#collidedBodies.push(body);
-                body.#collidedBodies.push(this);
+                continue; // Merge overlapping bodies before applying gravity
             }
 
-            const force = Vector2.fromAngle(theta, G * this.mass * body.mass / distSquared);
-            this.accel.x += force.x;
-            this.accel.y += force.y;
+            const scale = G * body.mass / (distSquared * Math.sqrt(distSquared));
+            this.accel.x += dx * scale;
+            this.accel.y += dy * scale;
         }
+    }
 
-        // Update telemetry
-        this.velocity.x += this.accel.x * dt / this.mass;
-        this.velocity.y += this.accel.y * dt / this.mass;
+    advanceVelocity(dt: number) {
+        this.velocity.x += this.accel.x * dt;
+        this.velocity.y += this.accel.y * dt;
+    }
+
+    advancePosition(dt: number) {
         this.pos.x += this.velocity.x * dt;
         this.pos.y += this.velocity.y * dt;
     }
